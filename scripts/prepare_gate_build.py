@@ -229,9 +229,11 @@ def build_gate_config_payload(
     package_name: str,
     target_activity: str,
 ) -> Dict:
-    raw_cfg = store.get("config") or {}
+    raw_cfg = store.get("config") if isinstance(store.get("config"), dict) else store
     cfg = dict(DEFAULT_CONFIG)
     for k, v in raw_cfg.items():
+        if k == "keys":
+            continue
         if v is not None:
             cfg[k] = v
 
@@ -241,22 +243,26 @@ def build_gate_config_payload(
     key_expiry: Dict[str, str] = {}
 
     for item in raw_keys:
-        if not isinstance(item, dict):
+        if isinstance(item, str):
+            raw_key = item.strip()
+            exp = None
+        elif isinstance(item, dict):
+            if item.get("status", "active") != "active":
+                continue
+            raw_key = str(item.get("key") or "").strip()
+            exp = item.get("expiresAt")
+        else:
             continue
-        if item.get("status", "active") != "active":
-            continue
-        raw_key = str(item.get("key") or "").strip()
         if not raw_key:
             continue
         normalized = raw_key if case_sensitive else raw_key.upper()
         digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         if digest not in key_hashes:
             key_hashes.append(digest)
-        exp = item.get("expiresAt")
         if exp:
             key_expiry[digest] = str(exp)[:10]
 
-    apk_meta = store.get("apk") or {}
+    apk_meta = store.get("apk") if isinstance(store.get("apk"), dict) else {}
     return {
         "packageName": package_name,
         "appName": str(apk_meta.get("appName") or ""),
@@ -1107,22 +1113,29 @@ def inject_dex_files(apk_path: Path, dex_dir: Path) -> None:
             next_index += 1
 
 
-def run_prepare(args: argparse.Namespace) -> None:
-    store_path = Path(args.store)
-    store: Dict = {}
+def load_template_or_store(template_path: Path, store_path: Path) -> Tuple[Dict, bool]:
+    """Return (data, is_universal_template)."""
+    if template_path.exists():
+        print(f"Loaded universal template from {template_path}")
+        return json.loads(template_path.read_text(encoding="utf-8")), True
     if store_path.exists():
-        store = json.loads(store_path.read_text(encoding="utf-8"))
         print(f"Loaded store config from {store_path}")
-    else:
-        print(f"[warn] Store file not found ({store_path}); using default config.")
+        return json.loads(store_path.read_text(encoding="utf-8")), False
+    print(f"[warn] Neither {template_path} nor {store_path} found; using default config.")
+    return {}, True
+
+
+def run_prepare(args: argparse.Namespace) -> None:
+    store, is_template = load_template_or_store(Path(args.template), Path(args.store))
 
     decoded_dir = Path(args.decoded_dir)
     manifest_path = decoded_dir / "AndroidManifest.xml"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Decoded manifest not found: {manifest_path}")
 
-    cfg = store.get("config") or {}
-    configured_target = str(cfg.get("targetActivity") or "")
+    cfg = store.get("config") if isinstance(store.get("config"), dict) else store
+    # Never inherit another app's targetActivity when using the universal template.
+    configured_target = "" if is_template else str(cfg.get("targetActivity") or "")
     verification_mode = str(cfg.get("verificationMode") or "offline")
 
     package_name, gate_class, target_activity, min_sdk = detect_and_patch_manifest(
@@ -1145,8 +1158,20 @@ def run_prepare(args: argparse.Namespace) -> None:
         generate_gate_activity_java(package_name, target_activity), encoding="utf-8"
     )
 
-    apk_meta = store.get("apk") or {}
-    raw_file_name = str(apk_meta.get("fileName") or Path(args.apk_path or "app.apk").name)
+    apk_path_obj = Path(args.apk_path or "app.apk")
+    apk_meta = store.get("apk") if isinstance(store.get("apk"), dict) else {}
+    if apk_path_obj.name != "current.apk":
+        raw_file_name = apk_path_obj.name
+    else:
+        raw_file_name = str(apk_meta.get("fileName") or "")
+        if not raw_file_name and Path(args.store).exists():
+            try:
+                store_meta = json.loads(Path(args.store).read_text(encoding="utf-8")).get("apk") or {}
+                raw_file_name = str(store_meta.get("fileName") or "")
+            except Exception:
+                pass
+        if not raw_file_name:
+            raw_file_name = apk_path_obj.name
     artifact_name = sanitize_artifact_name(raw_file_name)
     output_apk_name = f"{artifact_name}.apk"
 
@@ -1175,6 +1200,7 @@ def main() -> None:
     parser.add_argument("--apk", help="Path to unsigned APK (for --inject-dex)")
     parser.add_argument("--dex-dir", help="Directory containing compiled classes*.dex")
 
+    parser.add_argument("--template", default="gate-template.json")
     parser.add_argument("--store", default=".data/gateapk-store.json")
     parser.add_argument("--decoded-dir", default="decoded_apk")
     parser.add_argument("--build-dir", default="build_gate")
