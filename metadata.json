@@ -1,0 +1,6 @@
+{
+  "name": "GateAPK",
+  "description": "Upload any Android APK, customize a Welcome to our app key-entry popup, manage access keys, test live in a phone simulator, and export a ready-to-apply integration kit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

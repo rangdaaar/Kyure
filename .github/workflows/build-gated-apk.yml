@@ -1,0 +1,148 @@
+name: Build Gated Real APK
+
+on:
+  push:
+    paths:
+      - '.data/uploads/**'
+      - '.data/gateapk-store.json'
+      - 'scripts/prepare_gate_build.py'
+      - '.github/workflows/build-gated-apk.yml'
+  workflow_dispatch:
+    inputs:
+      apk_path:
+        description: 'Path to APK inside repo'
+        required: false
+        default: '.data/uploads/current.apk'
+
+permissions:
+  contents: read
+
+jobs:
+  build-gated-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build-tools & platform 34
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Apktool 2.11.1
+        run: |
+          curl -fsSL -o /usr/local/bin/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar"
+          curl -fsSL -o /usr/local/bin/apktool \
+            "https://raw.githubusercontent.com/iBotPeaches/Apktool/v2.11.1/scripts/linux/apktool"
+          chmod +x /usr/local/bin/apktool
+
+      - name: Locate uploaded APK
+        id: locate
+        env:
+          INPUT_APK: ${{ github.event.inputs.apk_path }}
+        run: |
+          APK_PATH="${INPUT_APK:-.data/uploads/current.apk}"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::APK file not found at $APK_PATH. Upload an APK in GateAPK Studio first."
+            exit 1
+          fi
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_PATH"
+
+      - name: Decode APK resources and manifest (preserve original DEX)
+        env:
+          APK_PATH: ${{ steps.locate.outputs.apk_path }}
+        run: |
+          rm -rf decoded_apk build_gate dist_apk
+          mkdir -p build_gate/classes build_gate/dex dist_apk
+          apktool d -f -s "$APK_PATH" -o decoded_apk
+
+      - name: Patch manifest, write gate_config.json, and generate GateActivity.java
+        id: prep
+        env:
+          APK_PATH: ${{ steps.locate.outputs.apk_path }}
+        run: |
+          python3 scripts/prepare_gate_build.py \
+            --store .data/gateapk-store.json \
+            --decoded-dir decoded_apk \
+            --build-dir build_gate \
+            --apk-path "$APK_PATH"
+
+      - name: Compile GateActivity.java to DEX
+        env:
+          JAVA_FILE: ${{ steps.prep.outputs.java_file }}
+          MIN_SDK: ${{ steps.prep.outputs.min_sdk }}
+        run: |
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          D8_BIN="$ANDROID_HOME/build-tools/34.0.0/d8"
+          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build_gate/classes "$JAVA_FILE"
+          find build_gate/classes -name '*.class' -print0 | xargs -0 "$D8_BIN" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output build_gate/dex
+          ls -lh build_gate/dex
+
+      - name: Rebuild APK with Apktool
+        run: |
+          if ! apktool b decoded_apk -o build_gate/unsigned.apk; then
+            echo "Default apktool (aapt2) build failed; retrying with --use-aapt1..."
+            apktool b --use-aapt1 decoded_apk -o build_gate/unsigned.apk
+          fi
+
+      - name: Inject GateActivity DEX into next DEX slot
+        run: |
+          python3 scripts/prepare_gate_build.py \
+            --inject-dex \
+            --apk build_gate/unsigned.apk \
+            --dex-dir build_gate/dex
+
+      - name: Zipalign and sign APK (v1/v2/v3)
+        env:
+          OUTPUT_APK_NAME: ${{ steps.prep.outputs.output_apk_name }}
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          "$BUILD_TOOLS/zipalign" -f -p 4 build_gate/unsigned.apk build_gate/aligned.apk
+
+          KEYSTORE_PATH="build_gate/gateapk-release.jks"
+          KS_PASS="${{ secrets.KEYSTORE_PASSWORD || 'gateapk123456' }}"
+          KEY_ALIAS="${{ secrets.KEY_ALIAS || 'gateapk' }}"
+
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$KS_PASS" \
+            -keypass "$KS_PASS" \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=GateAPK, OU=Build, O=GateAPK, L=City, S=State, C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "dist_apk/${OUTPUT_APK_NAME}" \
+            build_gate/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "dist_apk/${OUTPUT_APK_NAME}"
+          ls -lh "dist_apk/${OUTPUT_APK_NAME}"
+
+      - name: Upload signed gated APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.prep.outputs.artifact_name }}
+          path: dist_apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
