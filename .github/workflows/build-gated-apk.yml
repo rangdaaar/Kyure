@@ -31,27 +31,6 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android build-tools & platform 34
-        run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Install Apktool 2.11.1
-        run: |
-          curl -fsSL -o /usr/local/bin/apktool.jar \
-            "https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar"
-          curl -fsSL -o /usr/local/bin/apktool \
-            "https://raw.githubusercontent.com/iBotPeaches/Apktool/v2.11.1/scripts/linux/apktool"
-          chmod +x /usr/local/bin/apktool
-
       - name: Detect APKs to build
         id: detect
         env:
@@ -97,37 +76,110 @@ jobs:
               if not selected and Path("apks").is_dir():
                   selected = sorted(str(p) for p in Path("apks").rglob("*.apk") if p.is_file())
 
-              # Fallback to the APK uploaded inside GateAPK Studio.
+              # Fallback to the APK uploaded inside GateAPK Studio (if synced).
               if not selected and Path(".data/uploads/current.apk").is_file():
                   selected = [".data/uploads/current.apk"]
 
-          if not selected:
-              raise SystemExit("::error::No APK found in apks/ or .data/uploads/current.apk. Drop an .apk into apks/ and push.")
-
           Path("build_queue.json").write_text(json.dumps(selected, indent=2), encoding="utf-8")
-          print("Selected APKs:", selected)
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
               with open(gh_out, "a", encoding="utf-8") as f:
                   f.write(f"count={len(selected)}\n")
+                  f.write(f"found={'true' if selected else 'false'}\n")
+
+          if not selected:
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as s:
+                      s.write("## Waiting for an APK\n\n")
+                      s.write("No `.apk` file is currently in `apks/` (or `.data/uploads/current.apk`).\n\n")
+                      s.write("Upload any `.apk` into the **`apks/`** folder and commit — this workflow will automatically inject `gate-template.json` and produce the signed `*-gated.apk`.\n")
+              print("No APK found yet; skipping build step cleanly.")
+          else:
+              print("Selected APKs:", selected)
           PY
 
+      - name: Set up JDK 17
+        if: steps.detect.outputs.found == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure pre-installed Android SDK & build-tools
+        if: steps.detect.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK directory not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "Using Android SDK: $SDK_ROOT"
+
+          # Find sdkmanager if present.
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager" \
+            $(ls -d "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null || true); do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          # Only install API 34 / build-tools 34.0.0 if missing.
+          if [ ! -f "$SDK_ROOT/platforms/android-34/android.jar" ] || [ ! -d "$SDK_ROOT/build-tools/34.0.0" ]; then
+            if [ -z "$SDKMANAGER" ]; then
+              echo "::error::sdkmanager not found and android-34/build-tools 34.0.0 missing."
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+          ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/34.0.0"
+
+          if [ ! -f "$ANDROID_JAR" ]; then
+            ANDROID_JAR=$(ls "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          fi
+          if [ ! -x "$BUILD_TOOLS/d8" ]; then
+            BUILD_TOOLS=$(dirname "$(ls "$SDK_ROOT"/build-tools/*/d8 | sort -V | tail -n 1)")
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_JAR" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_JAR"
+          echo "BUILD_TOOLS=$BUILD_TOOLS"
+
+      - name: Download Apktool 2.11.1
+        if: steps.detect.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+          APKTOOL_JAR="$RUNNER_TEMP/apktool_2.11.1.jar"
+          curl -fSL --retry 3 -o "$APKTOOL_JAR" \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar"
+          java -jar "$APKTOOL_JAR" --version
+          echo "APKTOOL_JAR=$APKTOOL_JAR" >> "$GITHUB_ENV"
+
       - name: Build, inject popup template, zipalign, and sign APKs
+        if: steps.detect.outputs.found == 'true'
         id: build
         env:
           KS_PASS: ${{ secrets.KEYSTORE_PASSWORD || 'gateapk123456' }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'gateapk' }}
         run: |
           set -euo pipefail
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           D8_BIN="$BUILD_TOOLS/d8"
-          KEYSTORE_PATH="gateapk-release.jks"
+          KEYSTORE_PATH="$RUNNER_TEMP/gateapk-release.jks"
 
           rm -rf dist_apk
           mkdir -p dist_apk
 
-          keytool -genkeypair -v \
+          keytool -genkeypair \
             -keystore "$KEYSTORE_PATH" \
             -storepass "$KS_PASS" \
             -keypass "$KS_PASS" \
@@ -155,7 +207,7 @@ jobs:
             rm -rf decoded_apk build_gate prep.env
             mkdir -p build_gate/classes build_gate/dex
 
-            apktool d -f -s "$APK_PATH" -o decoded_apk
+            java -jar "$APKTOOL_JAR" d -f -s "$APK_PATH" -o decoded_apk
 
             python3 scripts/prepare_gate_build.py \
               --template gate-template.json \
@@ -165,7 +217,6 @@ jobs:
               --apk-path "$APK_PATH" \
               --github-output prep.env
 
-            # Load generated variables safely.
             PKG_NAME=$(grep '^package_name=' prep.env | cut -d= -f2-)
             TARGET_ACT=$(grep '^target_activity=' prep.env | cut -d= -f2-)
             MIN_SDK=$(grep '^min_sdk=' prep.env | cut -d= -f2-)
@@ -176,9 +227,9 @@ jobs:
             javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build_gate/classes "$JAVA_FILE"
             find build_gate/classes -name '*.class' -print0 | xargs -0 "$D8_BIN" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output build_gate/dex
 
-            if ! apktool b decoded_apk -o build_gate/unsigned.apk; then
+            if ! java -jar "$APKTOOL_JAR" b decoded_apk -o build_gate/unsigned.apk; then
               echo "Default apktool (aapt2) build failed; retrying with --use-aapt1..."
-              apktool b --use-aapt1 decoded_apk -o build_gate/unsigned.apk
+              java -jar "$APKTOOL_JAR" b --use-aapt1 decoded_apk -o build_gate/unsigned.apk
             fi
 
             python3 scripts/prepare_gate_build.py \
@@ -216,6 +267,7 @@ jobs:
           ls -lh dist_apk
 
       - name: Upload signed gated APK artifact(s)
+        if: steps.detect.outputs.found == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.build.outputs.artifact_name }}
